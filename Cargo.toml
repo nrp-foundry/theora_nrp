@@ -1,0 +1,34 @@
+[package]
+name = "theora_nrp"
+description = "A Theora video decoder in pure, safe Rust: a native port of Xiph.Org's libtheora decoder, picture for picture, with its post-processing filters."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "BSD-3-Clause"
+repository = "https://github.com/OctoKeights/theora_nrp"
+readme = "README.md"
+keywords = ["theora", "video", "decoder", "xiph", "ogg"]
+categories = ["multimedia::video", "multimedia::encoding", "game-development"]
+
+[dependencies]
+ogg_nrp = { version = "0.1.0", git = "https://github.com/OctoKeights/ogg_nrp" }
+
+[lints.rust]
+# No unsafe code in the library, its tests or examples.
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Integer and float conversions that narrow or reinterpret are the codec's arithmetic, as they
+# are in the original's C; each is deliberate, so these four are not flagged.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# The inner loops are libtheora's macros, inlined as they are there.
+inline_always = "allow"
+# libtheora's longest functions are kept whole, as the examples' runs of the comparison are.
+too_many_lines = "allow"
+# Flags clear pairs of names such as the planes' ystride and xstride.
+similar_names = "allow"
