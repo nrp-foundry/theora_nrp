@@ -15,6 +15,7 @@ use crate::internal::{
     clamp255,
 };
 use crate::{TH_EFAULT, TH_EINVAL};
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SbFlags {
@@ -39,7 +40,7 @@ pub(crate) struct Fragment {
 }
 
 /// A description of each fragment plane.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct FragmentPlane {
     /// The number of fragments in the horizontal direction.
     pub nhfrags: i32,
@@ -134,17 +135,179 @@ pub(crate) struct State {
 }
 
 /// A vector of `n` copies of `value`, or `TH_EFAULT` where the C library's
-/// allocation fails.
-///
-/// The memory is asked for twice: once in the way that can say no, and then,
-/// given back, in the way that hands out zeros without writing them. A header
-/// may describe a frame of hundreds of megapixels, and like the C library the
-/// decoder then only touches the memory it comes to use.
+/// allocation fails, using a single fallible reservation with no TOCTOU window.
 pub(crate) fn try_vec<T: Clone>(n: usize, value: T) -> Result<Vec<T>, i32> {
-    let mut probe: Vec<T> = Vec::new();
-    probe.try_reserve_exact(n).map_err(|_| TH_EFAULT)?;
-    drop(probe);
-    Ok(vec![value; n])
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| TH_EFAULT)?;
+    v.resize(n, value);
+    Ok(v)
+}
+
+/// Validated frame geometry and buffer sizes for [`State::new`].
+#[derive(Debug)]
+pub(crate) struct StateLayout {
+    pub bottom_pic_y: u32,
+    pub hdec: i32,
+    pub vdec: i32,
+    pub fplanes: [FragmentPlane; 3],
+    pub nfrags: isize,
+    pub nfrags_u: usize,
+    pub ysbs: u32,
+    pub csbs: u32,
+    pub nsbs: u32,
+    pub nsbs_u: usize,
+    pub nmbs: usize,
+    pub yhstride: i32,
+    pub chstride: i32,
+    pub yplane_sz: usize,
+    pub cplane_sz: usize,
+    pub ref_frame_sz: usize,
+}
+
+/// Validates `info` (`Err(TH_EINVAL)`) and checks all fragment, super-block,
+/// macro-block, and plane buffer counts against integer overflow and
+/// `max_isize` (`Err(TH_EFAULT)`).
+pub(crate) fn compute_layout(info: &Info, max_isize: usize) -> Result<StateLayout, i32> {
+    if (info.frame_width & 0xF) != 0
+        || (info.frame_height & 0xF) != 0
+        || info.frame_width == 0
+        || info.frame_width >= 0x10_0000
+        || info.frame_height == 0
+        || info.frame_height >= 0x10_0000
+        || info
+            .pic_x
+            .checked_add(info.pic_width)
+            .is_none_or(|end| end > info.frame_width)
+        || info
+            .pic_y
+            .checked_add(info.pic_height)
+            .is_none_or(|end| end > info.frame_height)
+        || info.pic_x > 255
+        || info.colorspace >= TH_CS_NSPACES
+    {
+        return Err(TH_EINVAL);
+    }
+    let Some(bottom_pic_y) = info
+        .frame_height
+        .checked_sub(info.pic_height)
+        .and_then(|rem| rem.checked_sub(info.pic_y))
+    else {
+        return Err(TH_EINVAL);
+    };
+    if bottom_pic_y > 255 {
+        return Err(TH_EINVAL);
+    }
+
+    // Figure out the number of fragments in each plane. (These parameters have
+    // already been validated to be multiples of 16.)
+    let yhfrags = (info.frame_width >> 3) as i32;
+    let yvfrags = (info.frame_height >> 3) as i32;
+    let hdec = i32::from(info.pixel_fmt as u32 & 1 == 0);
+    let vdec = i32::from(info.pixel_fmt as u32 & 2 == 0);
+    let chfrags = (yhfrags + hdec) >> hdec;
+    let cvfrags = (yvfrags + vdec) >> vdec;
+
+    let yfrags_u = (yhfrags as usize)
+        .checked_mul(yvfrags as usize)
+        .ok_or(TH_EFAULT)?;
+    let cfrags_u = (chfrags as usize)
+        .checked_mul(cvfrags as usize)
+        .ok_or(TH_EFAULT)?;
+    let nfrags_u = cfrags_u
+        .checked_mul(2)
+        .and_then(|c2| yfrags_u.checked_add(c2))
+        .ok_or(TH_EFAULT)?;
+    if nfrags_u > max_isize {
+        return Err(TH_EFAULT);
+    }
+    let yfrags = isize::try_from(yfrags_u).map_err(|_| TH_EFAULT)?;
+    let cfrags = isize::try_from(cfrags_u).map_err(|_| TH_EFAULT)?;
+    let nfrags = isize::try_from(nfrags_u).map_err(|_| TH_EFAULT)?;
+
+    // Figure out the number of super blocks in each plane.
+    let yhsbs = ((yhfrags + 3) >> 2) as u32;
+    let yvsbs = ((yvfrags + 3) >> 2) as u32;
+    let chsbs = ((chfrags + 3) >> 2) as u32;
+    let cvsbs = ((cvfrags + 3) >> 2) as u32;
+    let ysbs = yhsbs.checked_mul(yvsbs).ok_or(TH_EFAULT)?;
+    let csbs = chsbs.checked_mul(cvsbs).ok_or(TH_EFAULT)?;
+    let nsbs = csbs
+        .checked_mul(2)
+        .and_then(|c2| ysbs.checked_add(c2))
+        .ok_or(TH_EFAULT)?;
+    let nsbs_u = usize::try_from(nsbs).map_err(|_| TH_EFAULT)?;
+    if nsbs_u > max_isize {
+        return Err(TH_EFAULT);
+    }
+    let nmbs = usize::try_from(ysbs)
+        .ok()
+        .and_then(|y| y.checked_mul(4))
+        .ok_or(TH_EFAULT)?;
+    if nmbs > max_isize {
+        return Err(TH_EFAULT);
+    }
+
+    // Compute the image buffer parameters for each plane.
+    let yhstride = info.frame_width as i32 + 2 * OC_UMV_PADDING;
+    let yheight = info.frame_height as i32 + 2 * OC_UMV_PADDING;
+    let chstride = yhstride >> hdec;
+    let cheight = yheight >> vdec;
+    let yplane_sz = (yhstride as usize)
+        .checked_mul(yheight as usize)
+        .ok_or(TH_EFAULT)?;
+    let cplane_sz = (chstride as usize)
+        .checked_mul(cheight as usize)
+        .ok_or(TH_EFAULT)?;
+    let ref_frame_sz = cplane_sz
+        .checked_mul(2)
+        .and_then(|c2| yplane_sz.checked_add(c2))
+        .ok_or(TH_EFAULT)?;
+    if ref_frame_sz > max_isize || isize::try_from(ref_frame_sz).is_err() {
+        return Err(TH_EFAULT);
+    }
+
+    let fplanes = [
+        FragmentPlane {
+            nhfrags: yhfrags,
+            nvfrags: yvfrags,
+            froffset: 0,
+            nfrags: yfrags,
+            nsbs: ysbs,
+        },
+        FragmentPlane {
+            nhfrags: chfrags,
+            nvfrags: cvfrags,
+            froffset: yfrags,
+            nfrags: cfrags,
+            nsbs: csbs,
+        },
+        FragmentPlane {
+            nhfrags: chfrags,
+            nvfrags: cvfrags,
+            froffset: yfrags + cfrags,
+            nfrags: cfrags,
+            nsbs: csbs,
+        },
+    ];
+
+    Ok(StateLayout {
+        bottom_pic_y,
+        hdec,
+        vdec,
+        fplanes,
+        nfrags,
+        nfrags_u,
+        ysbs,
+        csbs,
+        nsbs,
+        nsbs_u,
+        nmbs,
+        yhstride,
+        chstride,
+        yplane_sz,
+        cplane_sz,
+        ref_frame_sz,
+    })
 }
 
 /// Fills in the mapping from block positions to fragment numbers for a single
@@ -296,95 +459,25 @@ const NREFS: usize = 3;
 impl State {
     /// `oc_state_init`, with the three reference buffers a decoder has.
     pub(crate) fn new(info: &Info) -> Result<State, i32> {
-        // First validate the parameters. The width and height of the encoded frame must
-        // be multiples of 16. They must also, when divided by 16, fit into a 16-bit
-        // unsigned integer. The displayable frame offset coordinates must fit into an
-        // 8-bit unsigned integer. Note that the offset Y in the API is specified on the
-        // opposite side from how it is specified in the bitstream, because the Y axis
-        // is flipped in the bitstream. The displayable frame must fit inside the
-        // encoded frame. The color space must be one known by the encoder.
-        if (info.frame_width & 0xF) != 0
-            || (info.frame_height & 0xF) != 0
-            || info.frame_width == 0
-            || info.frame_width >= 0x10_0000
-            || info.frame_height == 0
-            || info.frame_height >= 0x10_0000
-            || info.pic_x.wrapping_add(info.pic_width) > info.frame_width
-            || info.pic_y.wrapping_add(info.pic_height) > info.frame_height
-            || info.pic_x > 255
-            || info
-                .frame_height
-                .wrapping_sub(info.pic_height)
-                .wrapping_sub(info.pic_y)
-                > 255
-            || info.colorspace >= TH_CS_NSPACES
-        {
-            return Err(TH_EINVAL);
-        }
+        let layout = compute_layout(info, isize::MAX as usize)?;
         let mut info = info.clone();
         // Invert the sense of pic_y to match Theora's right-handed coordinate system.
-        info.pic_y = info
-            .frame_height
-            .wrapping_sub(info.pic_height)
-            .wrapping_sub(info.pic_y);
+        info.pic_y = layout.bottom_pic_y;
         let pixel_fmt = info.pixel_fmt as usize;
 
-        // Figure out the number of fragments in each plane. (These parameters have
-        // already been validated to be multiples of 16.)
-        let yhfrags = (info.frame_width >> 3) as i32;
-        let yvfrags = (info.frame_height >> 3) as i32;
-        let hdec = i32::from(info.pixel_fmt as u32 & 1 == 0);
-        let vdec = i32::from(info.pixel_fmt as u32 & 2 == 0);
-        let chfrags = (yhfrags + hdec) >> hdec;
-        let cvfrags = (yvfrags + vdec) >> vdec;
-        let yfrags = yhfrags as isize * yvfrags as isize;
-        let cfrags = chfrags as isize * cvfrags as isize;
-        let nfrags = yfrags + 2 * cfrags;
-        // Figure out the number of super blocks in each plane.
-        let yhsbs = ((yhfrags + 3) >> 2) as u32;
-        let yvsbs = ((yvfrags + 3) >> 2) as u32;
-        let chsbs = ((chfrags + 3) >> 2) as u32;
-        let cvsbs = ((cvfrags + 3) >> 2) as u32;
-        let ysbs = yhsbs * yvsbs;
-        let csbs = chsbs * cvsbs;
-        let nsbs = ysbs + 2 * csbs;
-        let nmbs = (ysbs as usize) << 2;
-        // (The C library checks these for overflow where pointers have 32 bits. With 64
-        // they hold the specification's upper limits, 1048560 by 1048560, and it is the
-        // caller's to refuse frames of a size it does not want memory taken for.)
-
-        // Initialize the fragment array.
-        let fplanes = [
-            FragmentPlane {
-                nhfrags: yhfrags,
-                nvfrags: yvfrags,
-                froffset: 0,
-                nfrags: yfrags,
-                nsbs: ysbs,
-            },
-            FragmentPlane {
-                nhfrags: chfrags,
-                nvfrags: cvfrags,
-                froffset: yfrags,
-                nfrags: cfrags,
-                nsbs: csbs,
-            },
-            FragmentPlane {
-                nhfrags: chfrags,
-                nvfrags: cvfrags,
-                froffset: yfrags + cfrags,
-                nfrags: cfrags,
-                nsbs: csbs,
-            },
+        let fplanes = layout.fplanes;
+        let sboffsets = [
+            0,
+            layout.ysbs as usize,
+            (layout.ysbs + layout.csbs) as usize,
         ];
-        let sboffsets = [0, ysbs as usize, (ysbs + csbs) as usize];
-        let frags = try_vec(nfrags as usize, Fragment::default())?;
-        let frag_mvs = try_vec(nfrags as usize, [0i8; 2])?;
-        let mut sb_maps = try_vec(nsbs as usize, [[0isize; 4]; 4])?;
-        let mut sb_flags = try_vec(nsbs as usize, SbFlags::default())?;
-        let mut mb_maps = try_vec(nmbs, [[0isize; 4]; 3])?;
-        let mut mb_modes = try_vec(nmbs, 0i8)?;
-        let coded_fragis = try_vec(nfrags as usize, 0isize)?;
+        let frags = try_vec(layout.nfrags_u, Fragment::default())?;
+        let frag_mvs = try_vec(layout.nfrags_u, [0i8; 2])?;
+        let mut sb_maps = try_vec(layout.nsbs_u, [[0isize; 4]; 4])?;
+        let mut sb_flags = try_vec(layout.nsbs_u, SbFlags::default())?;
+        let mut mb_maps = try_vec(layout.nmbs, [[0isize; 4]; 3])?;
+        let mut mb_modes = try_vec(layout.nmbs, 0i8)?;
+        let coded_fragis = try_vec(layout.nfrags_u, 0isize)?;
         // Create the mapping from super blocks to fragments.
         for pli in 0..3 {
             let fplane = &fplanes[pli];
@@ -403,22 +496,20 @@ impl State {
         // padded with 16 extra pixels on each side, to allow unrestricted motion
         // vectors without special casing the boundary. If chroma is decimated in either
         // direction, the padding is reduced by a factor of 2 on the appropriate sides.
-        // Compute the image buffer parameters for each plane.
-        let yhstride = info.frame_width as i32 + 2 * OC_UMV_PADDING;
-        let yheight = info.frame_height as i32 + 2 * OC_UMV_PADDING;
-        let chstride = yhstride >> hdec;
-        let cheight = yheight >> vdec;
-        let yplane_sz = yhstride as usize * yheight as usize;
-        let cplane_sz = chstride as usize * cheight as usize;
+        let yhstride = layout.yhstride;
+        let chstride = layout.chstride;
+        let hdec = layout.hdec;
+        let vdec = layout.vdec;
+        let yplane_sz = layout.yplane_sz;
+        let cplane_sz = layout.cplane_sz;
         let yoffset = OC_UMV_PADDING as isize + OC_UMV_PADDING as isize * yhstride as isize;
         let coffset = (OC_UMV_PADDING >> hdec) as isize
             + (OC_UMV_PADDING >> vdec) as isize * chstride as isize;
-        let ref_frame_sz = yplane_sz + 2 * cplane_sz;
         let mut ref_frame_data = Vec::with_capacity(NREFS);
         for _ in 0..NREFS {
-            ref_frame_data.push(try_vec(ref_frame_sz, 0u8)?);
+            ref_frame_data.push(try_vec(layout.ref_frame_sz, 0u8)?);
         }
-        let mut frag_buf_offs = try_vec(nfrags as usize, 0isize)?;
+        let mut frag_buf_offs = try_vec(layout.nfrags_u, 0isize)?;
         // Set up the width, height and stride for the image buffers, and the data
         // offsets; then flip each buffer upside down. This allows us to decode Theora's
         // bottom-up frames in their natural order, yet return a top-down buffer with a
@@ -485,13 +576,13 @@ impl State {
             frags,
             frag_buf_offs,
             frag_mvs,
-            nfrags,
+            nfrags: layout.nfrags,
             sb_maps,
             sb_flags,
-            nsbs,
+            nsbs: layout.nsbs,
             mb_maps,
             mb_modes,
-            nmbs,
+            nmbs: layout.nmbs,
             coded_fragis,
             ncoded_fragis: [0; 3],
             ntotal_coded_fragis: 0,
@@ -612,6 +703,61 @@ impl State {
         }
     }
 
+    /// Reconstructs a DC-only coded fragment (`last_zzi < 2`) directly from its
+    /// scalar `dc` component without zeroing or filling a 64-element coefficient
+    /// array.
+    pub(crate) fn frag_recon_dc(
+        &self,
+        frame: &mut [u8],
+        fragi: usize,
+        pli: usize,
+        dc: i16,
+        dc_quant: u16,
+    ) {
+        let p = i32::from(((i32::from(dc) * i32::from(dc_quant) + 15) >> 5) as i16);
+        let frag_buf_off = self.frag_buf_offs[fragi];
+        let mb_mode = i32::from(self.frags[fragi].mb_mode);
+        let ystride = self.ref_ystride[pli] as isize;
+        let mut dst = frag_buf_off;
+        if mb_mode == OC_MODE_INTRA {
+            let val = clamp255(p + 128);
+            for _ in 0..8 {
+                frame[dst as usize..dst as usize + 8].fill(val);
+                dst += ystride;
+            }
+        } else {
+            let reference = &self.ref_frame_data
+                [self.ref_frame_idx[OC_FRAME_FOR_MODE[mb_mode as usize]] as usize];
+            let mv = self.frag_mvs[fragi];
+            let (offset0, offset1) = self.get_mv_offsets(pli, i32::from(mv[0]), i32::from(mv[1]));
+            let mut src1 = frag_buf_off + offset0;
+            if let Some(offset1) = offset1 {
+                let mut src2 = frag_buf_off + offset1;
+                for _ in 0..8 {
+                    let out = &mut frame[dst as usize..dst as usize + 8];
+                    let a = &reference[src1 as usize..src1 as usize + 8];
+                    let b = &reference[src2 as usize..src2 as usize + 8];
+                    for j in 0..8 {
+                        out[j] = clamp255(p + ((i32::from(a[j]) + i32::from(b[j])) >> 1));
+                    }
+                    dst += ystride;
+                    src1 += ystride;
+                    src2 += ystride;
+                }
+            } else {
+                for _ in 0..8 {
+                    let out = &mut frame[dst as usize..dst as usize + 8];
+                    let a = &reference[src1 as usize..src1 as usize + 8];
+                    for j in 0..8 {
+                        out[j] = clamp255(p + i32::from(a[j]));
+                    }
+                    dst += ystride;
+                    src1 += ystride;
+                }
+            }
+        }
+    }
+
     /// `oc_state_frag_recon_c`: the pixels of one coded fragment, from its
     /// coefficients and what its mode predicts it from, into the frame being
     /// decoded.
@@ -624,17 +770,13 @@ impl State {
         last_zzi: i32,
         dc_quant: u16,
     ) {
-        // Apply the inverse transform.
         if last_zzi < 2 {
-            // Special case only having a DC component. We round this dequant product (and
-            // not any of the others) because there's no iDCT rounding.
-            let p = ((i32::from(dct_coeffs[0]) * i32::from(dc_quant) + 15) >> 5) as i16;
-            dct_coeffs.fill(p);
-        } else {
-            // First, dequantize the DC coefficient.
-            dct_coeffs[0] = (i32::from(dct_coeffs[0]) * i32::from(dc_quant)) as i16;
-            idct8x8(dct_coeffs, last_zzi);
+            self.frag_recon_dc(frame, fragi, pli, dct_coeffs[0], dc_quant);
+            return;
         }
+        // First, dequantize the DC coefficient.
+        dct_coeffs[0] = (i32::from(dct_coeffs[0]) * i32::from(dc_quant)) as i16;
+        idct8x8(dct_coeffs, last_zzi);
         // Fill in the target buffer.
         let frag_buf_off = self.frag_buf_offs[fragi];
         let mb_mode = i32::from(self.frags[fragi].mb_mode);
@@ -785,33 +927,22 @@ impl State {
 
     /// `th_granule_frame`.
     pub(crate) fn granule_frame(&self, granpos: i64) -> i64 {
-        if granpos >= 0 {
-            let iframe = granpos >> self.info.keyframe_granule_shift;
-            let pframe = granpos - (iframe << self.info.keyframe_granule_shift);
-            // 3.2.0 streams store the frame index in the granule position. 3.2.1 and later
-            // store the frame count. We return the index, so adjust the value if we have a
-            // 3.2.1 or later stream.
-            return iframe + pframe - i64::from(self.info.version_check(3, 2, 1));
-        }
-        -1
+        self.info.granule_frame(granpos)
     }
 
     /// `th_granule_time`.
     pub(crate) fn granule_time(&self, granpos: i64) -> f64 {
-        if granpos >= 0 {
-            return (self.granule_frame(granpos) + 1) as f64
-                * (f64::from(self.info.fps_denominator) / f64::from(self.info.fps_numerator));
-        }
-        -1.0
+        self.info.granule_time(granpos)
     }
 }
 
 /// The filter's correction for a value `f`: the bounding values array computes
 /// `OC_CLAMPI(OC_MINI(-_2flimit-f,0),f,OC_MAXI(_2flimit-f,0))` where `_2flimit`
-/// is twice the loop filter limit.
+/// is twice the loop filter limit. For four `u8` samples `f` is in `-1020..=1020`,
+/// so `127 + ((f + 4) >> 3)` is always in `0..=255`.
 #[inline(always)]
 fn bound(bv: &[i32; 256], f: i32) -> i32 {
-    bv[(127 + ((f + 4) >> 3)) as usize]
+    bv[(127 + ((f + 4) >> 3)) as usize & 0xFF]
 }
 
 fn loop_filter_h(frame: &mut [u8], pix: isize, ystride: isize, bv: &[i32; 256]) {
@@ -827,20 +958,57 @@ fn loop_filter_h(frame: &mut [u8], pix: isize, ystride: isize, bv: &[i32; 256]) 
 }
 
 fn loop_filter_v(frame: &mut [u8], pix: isize, ystride: isize, bv: &[i32; 256]) {
-    let pix = pix - ystride * 2;
-    for x in 0..8 {
-        let at = |row: isize| (pix + ystride * row + x) as usize;
-        let f = i32::from(frame[at(0)]) - i32::from(frame[at(3)])
-            + 3 * (i32::from(frame[at(2)]) - i32::from(frame[at(1)]));
-        let f = bound(bv, f);
-        frame[at(1)] = clamp255(i32::from(frame[at(1)]) + f);
-        frame[at(2)] = clamp255(i32::from(frame[at(2)]) - f);
+    if ystride <= -8 {
+        let s = (-ystride) as usize;
+        let base = (pix + ystride) as usize;
+        let sub = &mut frame[base..base + 3 * s + 8];
+        let (r3, rest) = sub.split_at_mut(s);
+        let (r2, rest) = rest.split_at_mut(s);
+        let (r1, r0) = rest.split_at_mut(s);
+        let p3 = &r3[..8];
+        let p2 = &mut r2[..8];
+        let p1 = &mut r1[..8];
+        let p0 = &r0[..8];
+        for x in 0..8 {
+            let f = i32::from(p0[x]) - i32::from(p3[x]) + 3 * (i32::from(p2[x]) - i32::from(p1[x]));
+            let f = bound(bv, f);
+            p1[x] = clamp255(i32::from(p1[x]) + f);
+            p2[x] = clamp255(i32::from(p2[x]) - f);
+        }
+    } else if ystride >= 8 {
+        let s = ystride as usize;
+        let base = (pix - 2 * ystride) as usize;
+        let sub = &mut frame[base..base + 3 * s + 8];
+        let (r0, rest) = sub.split_at_mut(s);
+        let (r1, rest) = rest.split_at_mut(s);
+        let (r2, r3) = rest.split_at_mut(s);
+        let p0 = &r0[..8];
+        let p1 = &mut r1[..8];
+        let p2 = &mut r2[..8];
+        let p3 = &r3[..8];
+        for x in 0..8 {
+            let f = i32::from(p0[x]) - i32::from(p3[x]) + 3 * (i32::from(p2[x]) - i32::from(p1[x]));
+            let f = bound(bv, f);
+            p1[x] = clamp255(i32::from(p1[x]) + f);
+            p2[x] = clamp255(i32::from(p2[x]) - f);
+        }
+    } else {
+        let pix = pix - ystride * 2;
+        for x in 0..8 {
+            let at = |row: isize| (pix + ystride * row + x) as usize;
+            let f = i32::from(frame[at(0)]) - i32::from(frame[at(3)])
+                + 3 * (i32::from(frame[at(2)]) - i32::from(frame[at(1)]));
+            let f = bound(bv, f);
+            frame[at(1)] = clamp255(i32::from(frame[at(1)]) + f);
+            frame[at(2)] = clamp255(i32::from(frame[at(2)]) - f);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn state(pixel_fmt: crate::PixelFmt) -> State {
         let info = Info {
@@ -958,6 +1126,22 @@ mod tests {
                 colorspace: 3,
                 ..good.clone()
             },
+            // Wrapping-addition / wrapping-subtraction bypasses that previously slipped past:
+            Info {
+                pic_x: 10,
+                pic_width: u32::MAX - 5,
+                ..good.clone()
+            },
+            Info {
+                pic_y: 10,
+                pic_height: u32::MAX - 5,
+                ..good.clone()
+            },
+            Info {
+                pic_y: u32::MAX,
+                pic_height: 1,
+                ..good.clone()
+            },
         ] {
             assert_eq!(State::new(&bad).err(), Some(TH_EINVAL));
         }
@@ -968,5 +1152,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(odd.info.keyframe_granule_shift, 31);
+    }
+
+    #[test]
+    fn layout_32bit_overflow_returns_efault() {
+        let max_32bit_isize = i32::MAX as usize;
+        // 65536x65536 overflows 32-bit `yplane_sz` / `ref_frame_sz` (`isize::MAX`).
+        let huge_32 = Info {
+            frame_width: 65_536,
+            frame_height: 65_536,
+            pic_width: 65_536,
+            pic_height: 65_536,
+            pixel_fmt: crate::PixelFmt::Pf444,
+            ..Info::new()
+        };
+        assert_eq!(
+            compute_layout(&huge_32, max_32bit_isize).err(),
+            Some(TH_EFAULT)
+        );
+
+        // Spec upper limit 1048560x1048560 fails cleanly with TH_EFAULT on both 32-bit and 64-bit.
+        let spec_max = Info {
+            frame_width: 1_048_560,
+            frame_height: 1_048_560,
+            pic_width: 1_048_560,
+            pic_height: 1_048_560,
+            pixel_fmt: crate::PixelFmt::Pf444,
+            ..Info::new()
+        };
+        assert_eq!(
+            compute_layout(&spec_max, max_32bit_isize).err(),
+            Some(TH_EFAULT)
+        );
+        assert_eq!(State::new(&spec_max).err(), Some(TH_EFAULT));
     }
 }

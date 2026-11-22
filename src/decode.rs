@@ -3,6 +3,7 @@
 //! libtheora unless asked for).
 
 use crate::bitpack::PackBuf;
+use crate::color::convert_picture;
 use crate::huffdec::HuffTree;
 use crate::info::{Info, SetupInfo};
 use crate::internal::{
@@ -13,7 +14,9 @@ use crate::internal::{
 };
 use crate::quant::{dequant_index, dequant_tables_init};
 use crate::state::{ImgGeom, State, try_vec};
-use crate::{ImgPlane, TH_DUPFRAME, TH_EBADPACKET, TH_EIMPL, TH_EINVAL, YCbCrBuffer};
+use crate::{ImgPlane, TH_DUPFRAME, TH_EBADPACKET, TH_EIMPL, TH_EINVAL, TheoraError, YCbCrBuffer};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use ogg_nrp::Packet;
 
 /// No post-processing.
@@ -375,8 +378,14 @@ enum PlaneBuf {
     Pp,
 }
 
-/// Called with rows of a frame as they become ready, and with the first and the
-/// row past the last of them, counted from the top in rows of the luma plane.
+/// Callback invoked (`th_stripe_callback`) as stripes of a frame finish
+/// decoding: `(buf, yfrag0, yfrag_end)`.
+///
+/// `yfrag0` (inclusive) and `yfrag_end` (exclusive) are **8-pixel luma fragment
+/// rows** counted from the top of the encoded frame — *not* single pixel rows.
+/// They correspond to luma pixel rows `yfrag0 * 8` up to
+/// `(yfrag_end * 8).min(buf[0].height)` (and for vertically decimated `Pf420`
+/// chroma planes, `yfrag0 * 4` up to `(yfrag_end * 4).min(buf[1].height)`).
 pub type StripeCallback = Box<dyn FnMut(&YCbCrBuffer<'_>, i32, i32) + Send>;
 
 /// A Theora decoder (`th_dec_ctx`).
@@ -410,8 +419,21 @@ pub struct DecCtx {
     /// buffers.
     pp_frame_buf: [ImgGeom; 3],
     pp_frame_src: [PlaneBuf; 3],
+    /// Inline MCU decoding pipeline state (avoids per-frame heap allocation).
+    pipe: Pipeline,
     /// The striped decode callback function.
     stripe_cb: Option<StripeCallback>,
+}
+
+impl core::fmt::Debug for DecCtx {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DecCtx")
+            .field("info", &self.info())
+            .field("pp_level", &self.pp_level)
+            .field("granpos", &self.state.granpos)
+            .field("has_stripe_cb", &self.stripe_cb.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 struct Pipeline {
@@ -434,19 +456,42 @@ struct Pipeline {
     pp_level: i32,
 }
 
+impl Pipeline {
+    fn new() -> Self {
+        Self {
+            bounding_values: [0; 256],
+            ti: [[0; 64]; 3],
+            eob_runs: [[0; 64]; 3],
+            coded_fragis: [0; 3],
+            uncoded_fragis: [0; 3],
+            ncoded_fragis: [0; 3],
+            nuncoded_fragis: [0; 3],
+            dequant: [[[0; 2]; 3]; 3],
+            fragy0: [0; 3],
+            fragy_end: [0; 3],
+            pred_last: [[0; 3]; 3],
+            mcu_nvfrags: 0,
+            loop_filter: false,
+            pp_level: OC_PP_LEVEL_DISABLED,
+        }
+    }
+}
+
 impl DecCtx {
-    /// `th_decode_alloc`: a decoder for the stream the headers describe. `None`
-    /// when the description is not one a decoder can be made for (see [`Info`]), or
-    /// there is not the memory for its frames.
-    #[must_use]
-    pub fn alloc(info: &Info, setup: &SetupInfo) -> Option<DecCtx> {
-        let mut state = State::new(info).ok()?;
+    pub(crate) fn try_alloc(info: &Info, setup: &SetupInfo) -> Result<DecCtx, TheoraError> {
+        let mut state = State::new(info)
+            .map_err(|code| TheoraError::from_code(code).unwrap_or(TheoraError::Fault))?;
         let huff_tables = setup.huff_tables.clone();
         // For each fragment, allocate one byte for every DCT coefficient token, plus
         // one byte for extra-bits for each token, plus one more byte for the long EOB
         // run, just in case it's the very last token and has a run length of one.
-        let dct_tokens = try_vec((64 + 64 + 1) * state.nfrags as usize, 0u8).ok()?;
-        state.dequant_tables = vec![[0u16; 64]; 64 * 3 * 2];
+        let dct_tokens_len = usize::try_from(state.nfrags)
+            .ok()
+            .and_then(|n| n.checked_mul(64 + 64 + 1))
+            .filter(|&len| isize::try_from(len).is_ok())
+            .ok_or(TheoraError::Fault)?;
+        let dct_tokens = try_vec(dct_tokens_len, 0u8).map_err(|_| TheoraError::Fault)?;
+        state.dequant_tables = try_vec(64 * 3 * 2, [0u16; 64]).map_err(|_| TheoraError::Fault)?;
         let mut pp_dc_scale = [0i32; 64];
         dequant_tables_init(&mut state.dequant_tables, &mut pp_dc_scale, &setup.qinfo);
         let mut pp_sharp_mod = [0i32; 64];
@@ -470,7 +515,7 @@ impl DecCtx {
         state.loop_filter_limits = setup.qinfo.loop_filter_limits;
         state.curframe_num = 0;
         let pp_frame_buf = state.ref_frame_bufs;
-        Some(DecCtx {
+        Ok(DecCtx {
             state,
             huff_tables,
             ti0: [[0; 64]; 3],
@@ -486,8 +531,32 @@ impl DecCtx {
             pp_frame_state: 0,
             pp_frame_buf,
             pp_frame_src: [PlaneBuf::Ref(0); 3],
+            pipe: Pipeline::new(),
             stripe_cb: None,
         })
+    }
+
+    /// `th_decode_alloc`: a decoder for the stream the headers describe. `None`
+    /// when the description is not one a decoder can be made for (see [`Info`]), or
+    /// there is not the memory for its frames.
+    #[must_use]
+    pub fn alloc(info: &Info, setup: &SetupInfo) -> Option<DecCtx> {
+        Self::try_alloc(info, setup).ok()
+    }
+
+    /// Like [`alloc`](Self::alloc), but returns `None` immediately without
+    /// allocating if `u64::from(info.frame_width) * u64::from(info.frame_height) >
+    /// max_pixels`.
+    #[must_use]
+    pub fn alloc_with_max_pixels(
+        info: &Info,
+        setup: &SetupInfo,
+        max_pixels: u64,
+    ) -> Option<DecCtx> {
+        if u64::from(info.frame_width) * u64::from(info.frame_height) > max_pixels {
+            return None;
+        }
+        Self::alloc(info, setup)
     }
 
     /// The stream's description, as the decoder was made with it.
@@ -507,11 +576,24 @@ impl DecCtx {
     }
 
     /// `th_decode_ctl` with `TH_DECCTL_SET_PPLEVEL`: sets the post-processing
-    /// level, from 0 (none, as a decoder starts) to
-    /// [`pplevel_max`](Self::pplevel_max): deblocking, then deringing, of the luma
-    /// plane and then of the chroma planes as well. It takes effect from the next
-    /// key frame. Returns 0, or [`TH_EINVAL`](crate::TH_EINVAL) for a level out of
-    /// range.
+    /// level, from `0` (disabled, the default) to [`pplevel_max`](Self::pplevel_max)
+    /// (`7`):
+    ///
+    /// - `0`: disabled (frees post-processing buffers on the next frame),
+    /// - `1`: tracks per-block DC quantizer indices without filtering,
+    /// - `2`: luma deblocking,
+    /// - `3`: luma deblocking and deringing,
+    /// - `4`: luma deblocking and stronger deringing,
+    /// - `5`: luma and chroma deblocking,
+    /// - `6`: luma and chroma deblocking and deringing,
+    /// - `7`: luma and chroma deblocking and stronger deringing.
+    ///
+    /// Enabling post-processing from `0` requires a keyframe to begin tracking
+    /// per-block DC quantizers; once tracking is active (`>= 1`), switching
+    /// between levels `1..=7` or disabling back to `0` takes effect on the very
+    /// next frame. Returns `0`, or [`TH_EINVAL`](crate::TH_EINVAL) if `pp_level`
+    /// is out of range.
+    #[must_use]
     pub fn set_pplevel(&mut self, pp_level: i32) -> i32 {
         if !(0..=OC_PP_LEVEL_MAX).contains(&pp_level) {
             return TH_EINVAL;
@@ -520,17 +602,23 @@ impl DecCtx {
         0
     }
 
-    /// `th_decode_ctl` with `TH_DECCTL_SET_GRANPOS`: sets the granule position,
-    /// after a seek: the position of the frame before the next one to be given.
-    /// Returns 0, or [`TH_EINVAL`](crate::TH_EINVAL) for a negative position.
+    /// `th_decode_ctl` with `TH_DECCTL_SET_GRANPOS`: sets the granule position of
+    /// the *next* packet's frame to be decoded by [`packetin`](Self::packetin)
+    /// (for instance when syncing to a packet with `op.granulepos >= 0` or after
+    /// seeking to a keyframe).
+    ///
+    /// Returns `0`, or [`TH_EINVAL`](crate::TH_EINVAL) for a negative position.
+    #[must_use]
     pub fn set_granpos(&mut self, granpos: i64) -> i32 {
         if granpos < 0 {
             return TH_EINVAL;
         }
         let shift = self.state.info.keyframe_granule_shift;
         self.state.granpos = granpos;
-        self.state.keyframe_num = (granpos >> shift) - i64::from(self.state.granpos_bias);
-        self.state.curframe_num = self.state.keyframe_num + (granpos & ((1i64 << shift) - 1));
+        let iframe = granpos >> shift;
+        let pframe = granpos & ((1i64 << shift) - 1);
+        self.state.keyframe_num = iframe - i64::from(self.state.granpos_bias);
+        self.state.curframe_num = self.state.keyframe_num.saturating_add(pframe);
         0
     }
 
@@ -549,11 +637,154 @@ impl DecCtx {
         self.state.granule_frame(granpos)
     }
 
+    /// Extracts the 0-based frame index of the keyframe that `granpos` depends on,
+    /// or `-1` for a negative position.
+    #[must_use]
+    pub fn granule_keyframe(&self, granpos: i64) -> i64 {
+        self.state.info.granule_keyframe(granpos)
+    }
+
     /// `th_granule_time`: the time in seconds a granule position's frame ends at;
-    /// -1 for a negative position.
+    /// -1 for a negative position or when `fps_numerator == 0`.
     #[must_use]
     pub fn granule_time(&self, granpos: i64) -> f64 {
         self.state.granule_time(granpos)
+    }
+
+    /// Returns `(pic_width, pic_height)` of the cropped display picture within the
+    /// encoded frame.
+    #[must_use]
+    pub fn picture_dimensions(&self) -> (u32, u32) {
+        (self.state.info.pic_width, self.state.info.pic_height)
+    }
+
+    /// Returns a cropped planar [`YCbCrBuffer`] view restricted to the visible
+    /// picture region `(pic_x, pic_y, pic_width, pic_height)`.
+    ///
+    /// Note that when `pic_x` or `pic_y` is odd on a sub-sampled format (`Pf420`
+    /// or `Pf422`), the chroma planes start at `pic_x >> 1` / `pic_y >> 1` and
+    /// include all chroma samples covering the picture. [`picture_rgb`](Self::picture_rgb),
+    /// [`picture_rgba`](Self::picture_rgba), and [`picture_bgra`](Self::picture_bgra)
+    /// account for odd `pic_x` / `pic_y` sub-sample alignment automatically.
+    #[must_use]
+    pub fn picture_ycbcr<'a>(&'a self) -> YCbCrBuffer<'a> {
+        let full = self.ycbcr_out();
+        let pic_w = self.state.info.pic_width;
+        let pic_h = self.state.info.pic_height;
+        let pic_x = self.state.info.pic_x;
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        if pic_w == 0 || pic_h == 0 {
+            return full.map(|p| ImgPlane {
+                width: 0,
+                height: 0,
+                stride: p.stride,
+                data: &[],
+            });
+        }
+        let hdec = u32::from(self.state.pixel_fmt & 1 == 0);
+        let vdec = u32::from(self.state.pixel_fmt & 2 == 0);
+        let crop_plane = |plane: ImgPlane<'a>, x0: u32, y0: u32, w: u32, h: u32| -> ImgPlane<'a> {
+            let stride = plane.stride as usize;
+            let start = y0 as usize * stride + x0 as usize;
+            let len = (h as usize - 1) * stride + w as usize;
+            ImgPlane {
+                width: w as i32,
+                height: h as i32,
+                stride: plane.stride,
+                data: &plane.data[start..start + len],
+            }
+        };
+        let cx0 = pic_x >> hdec;
+        let cy0 = top_pic_y >> vdec;
+        let cw = ((pic_x + pic_w + hdec) >> hdec) - cx0;
+        let ch = ((top_pic_y + pic_h + vdec) >> vdec) - cy0;
+        [
+            crop_plane(full[0], pic_x, top_pic_y, pic_w, pic_h),
+            crop_plane(full[1], cx0, cy0, cw, ch),
+            crop_plane(full[2], cx0, cy0, cw, ch),
+        ]
+    }
+
+    /// Converts the cropped display picture (`pic_width` by `pic_height` at
+    /// `pic_x`, `pic_y`) into packed 24-bit RGB (`[R, G, B]`) using ITU-R BT.601
+    /// studio-swing lookup tables.
+    ///
+    /// `stride` is the byte pitch between output rows (typically
+    /// `pic_width as usize * 3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TheoraError::InvalidArgument`] if `stride < pic_width as usize * 3`
+    /// or `out` is too small to hold `pic_height` rows at `stride`.
+    pub fn picture_rgb(&self, out: &mut [u8], stride: usize) -> Result<(), TheoraError> {
+        let planes = self.ycbcr_out();
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        convert_picture::<3, 0, 1, 2>(
+            &planes,
+            self.state.pixel_fmt,
+            self.state.info.pic_x,
+            top_pic_y,
+            self.state.info.pic_width,
+            self.state.info.pic_height,
+            out,
+            stride,
+        )
+    }
+
+    /// Converts the cropped display picture (`pic_width` by `pic_height` at
+    /// `pic_x`, `pic_y`) into packed 32-bit RGBA (`[R, G, B, 255]`) using ITU-R
+    /// BT.601 studio-swing lookup tables.
+    ///
+    /// `stride` is the byte pitch between output rows (typically
+    /// `pic_width as usize * 4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TheoraError::InvalidArgument`] if `stride < pic_width as usize * 4`
+    /// or `out` is too small to hold `pic_height` rows at `stride`.
+    pub fn picture_rgba(&self, out: &mut [u8], stride: usize) -> Result<(), TheoraError> {
+        let planes = self.ycbcr_out();
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        convert_picture::<4, 0, 1, 2>(
+            &planes,
+            self.state.pixel_fmt,
+            self.state.info.pic_x,
+            top_pic_y,
+            self.state.info.pic_width,
+            self.state.info.pic_height,
+            out,
+            stride,
+        )
+    }
+
+    /// Converts the cropped display picture (`pic_width` by `pic_height` at
+    /// `pic_x`, `pic_y`) into packed 32-bit BGRA (`[B, G, R, 255]`) using ITU-R
+    /// BT.601 studio-swing lookup tables.
+    ///
+    /// `stride` is the byte pitch between output rows (typically
+    /// `pic_width as usize * 4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TheoraError::InvalidArgument`] if `stride < pic_width as usize * 4`
+    /// or `out` is too small to hold `pic_height` rows at `stride`.
+    pub fn picture_bgra(&self, out: &mut [u8], stride: usize) -> Result<(), TheoraError> {
+        let planes = self.ycbcr_out();
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        convert_picture::<4, 2, 1, 0>(
+            &planes,
+            self.state.pixel_fmt,
+            self.state.info.pic_x,
+            top_pic_y,
+            self.state.info.pic_width,
+            self.state.info.pic_height,
+            out,
+            stride,
+        )
     }
 
     fn frame_header_unpack(&mut self, opb: &mut PackBuf) -> i32 {
@@ -1263,29 +1494,19 @@ impl DecCtx {
         false
     }
 
-    /// Initialize the main decoding pipeline.
-    fn pipeline_init(&mut self) -> Box<Pipeline> {
-        let mut pipe = Box::new(Pipeline {
-            bounding_values: [0; 256],
-            // Initialize the token and extra bits indices for each plane and coefficient.
-            ti: self.ti0,
-            // Also copy over the initial the EOB run counts.
-            eob_runs: self.eob_runs,
-            coded_fragis: [0; 3],
-            uncoded_fragis: [0; 3],
-            ncoded_fragis: [0; 3],
-            nuncoded_fragis: [0; 3],
-            dequant: [[[0; 2]; 3]; 3],
-            fragy0: [0; 3],
-            fragy_end: [0; 3],
-            // Set the previous DC predictor to 0 for all color planes and frame types.
-            pred_last: [[0; 3]; 3],
-            // If chroma is sub-sampled in the vertical direction, we have to decode two
-            // super block rows of Y' for each super block row of Cb and Cr.
-            mcu_nvfrags: 4 << i32::from(self.state.pixel_fmt & 2 == 0),
-            loop_filter: false,
-            pp_level: OC_PP_LEVEL_DISABLED,
-        });
+    /// Initialize the main decoding pipeline in place (`self.pipe`).
+    fn pipeline_init(&mut self) {
+        // Initialize any buffers needed for post-processing. We also save the current
+        // post-processing level, to guard against the user changing it from a callback.
+        let pp_disabled = self.postprocess_init();
+        let pipe = &mut self.pipe;
+        pipe.ti = self.ti0;
+        pipe.eob_runs = self.eob_runs;
+        pipe.fragy0 = [0; 3];
+        pipe.fragy_end = [0; 3];
+        pipe.pred_last = [[0; 3]; 3];
+        pipe.mcu_nvfrags = 4 << i32::from(self.state.pixel_fmt & 2 == 0);
+
         // Set up per-plane pointers to the coded and uncoded fragments lists.
         let mut coded_fragis = 0isize;
         let mut uncoded_fragis = self.state.nfrags;
@@ -1307,9 +1528,7 @@ impl DecCtx {
         }
         // Initialize the bounding value array for the loop filter.
         pipe.loop_filter = self.state.loop_filter_init(&mut pipe.bounding_values);
-        // Initialize any buffers needed for post-processing. We also save the current
-        // post-processing level, to guard against the user changing it from a callback.
-        if self.postprocess_init() {
+        if pp_disabled {
             // If we don't have enough information to post-process, disable it, regardless
             // of the user-requested level.
             pipe.pp_level = OC_PP_LEVEL_DISABLED;
@@ -1319,15 +1538,15 @@ impl DecCtx {
         } else {
             pipe.pp_level = self.pp_level;
         }
-        pipe
     }
 
     /// Undo the DC prediction in a single plane of an MCU (one or two super block
     /// rows). As a side effect, the number of coded and uncoded fragments in this
     /// plane of the MCU is also computed.
-    fn dc_unpredict_mcu_plane(&mut self, pipe: &mut Pipeline, pli: usize) {
+    fn dc_unpredict_mcu_plane(&mut self, pli: usize) {
         // Compute the first and last fragment row of the current MCU for this plane.
         let fplane = self.state.fplanes[pli];
+        let pipe = &mut self.pipe;
         let fragy0 = pipe.fragy0[pli];
         let fragy_end = pipe.fragy_end[pli];
         let nhfrags = fplane.nhfrags as usize;
@@ -1433,9 +1652,10 @@ impl DecCtx {
     /// fragments in this plane of the MCU be counted. The token lists for each
     /// color plane and coefficient should also be filled in, along with initial
     /// token offsets, extra bits offsets, and EOB run counts.
-    fn frags_recon_mcu_plane(&mut self, frame: &mut [u8], pipe: &mut Pipeline, pli: usize) {
+    fn frags_recon_mcu_plane(&mut self, frame: &mut [u8], pli: usize) {
         let state = &self.state;
         let dct_tokens = &self.dct_tokens;
+        let pipe = &mut self.pipe;
         let coded_fragis = pipe.coded_fragis[pli] as usize;
         let ncoded_fragis = pipe.ncoded_fragis[pli] as usize;
         let ti = &mut pipe.ti[pli];
@@ -1444,15 +1664,18 @@ impl DecCtx {
             state.dequant_tables[pipe.dequant[pli][0][0]][0],
             state.dequant_tables[pipe.dequant[pli][0][1]][0],
         ];
+        // Reused across fragments so DC-only blocks (`last_zzi < 2`) never zero or
+        // fill a 64-entry coefficient buffer.
+        let mut dct_coeffs = [0i16; 64];
         for &fragi in &state.coded_fragis[coded_fragis..coded_fragis + ncoded_fragis] {
             let fragi = fragi as usize;
-            let mut dct_coeffs = [0i16; 64];
             let qti = usize::from(state.frags[fragi].mb_mode != INTRA);
             let ac_quant =
                 &state.dequant_tables[pipe.dequant[pli][usize::from(state.frags[fragi].qii)][qti]];
             // Decode the AC coefficients.
             let mut last_zzi = 0;
             let mut zzi = 0usize;
+            let mut dirty = false;
             while zzi < 64 {
                 last_zzi = zzi;
                 if eob_runs[zzi] != 0 {
@@ -1485,21 +1708,30 @@ impl DecCtx {
                 zzi += rlen;
                 // (The C library's zig-zag table sends an index past the end of the block,
                 // which a corrupt stream can make, to a dumping ground.)
-                if zzi < 64 {
+                if zzi > 0 && zzi < 64 && coeff != 0 {
                     dct_coeffs[usize::from(OC_FZIG_ZAG[zzi])] =
                         (coeff * i32::from(ac_quant[zzi])) as i16;
+                    dirty = true;
                 }
                 zzi += usize::from(eob == 0);
             }
-            dct_coeffs[0] = state.frags[fragi].dc;
-            state.frag_recon(
-                frame,
-                fragi,
-                pli,
-                &mut dct_coeffs,
-                last_zzi as i32,
-                dc_quant[qti],
-            );
+            if last_zzi < 2 {
+                if dirty {
+                    dct_coeffs.fill(0);
+                }
+                state.frag_recon_dc(frame, fragi, pli, state.frags[fragi].dc, dc_quant[qti]);
+            } else {
+                dct_coeffs[0] = state.frags[fragi].dc;
+                state.frag_recon(
+                    frame,
+                    fragi,
+                    pli,
+                    &mut dct_coeffs,
+                    last_zzi as i32,
+                    dc_quant[qti],
+                );
+                dct_coeffs.fill(0);
+            }
         }
         pipe.coded_fragis[pli] += ncoded_fragis as isize;
         // Right now the reconstructed MCU has only the coded blocks in it. Copy the
@@ -1716,10 +1948,11 @@ impl DecCtx {
 
     fn granpos_update(&mut self, granpos: Option<&mut i64>) {
         let state = &mut self.state;
-        state.granpos = ((state.keyframe_num + i64::from(state.granpos_bias))
-            << state.info.keyframe_granule_shift)
-            + (state.curframe_num - state.keyframe_num);
-        state.curframe_num += 1;
+        let kf = i128::from(state.keyframe_num) + i128::from(state.granpos_bias);
+        let pframe = (i128::from(state.curframe_num) - i128::from(state.keyframe_num)).max(0);
+        let gp = (kf << state.info.keyframe_granule_shift) + pframe;
+        state.granpos = i64::try_from(gp).unwrap_or(i64::MAX);
+        state.curframe_num = state.curframe_num.saturating_add(1);
         if let Some(granpos) = granpos {
             *granpos = state.granpos;
         }
@@ -1738,6 +1971,7 @@ impl DecCtx {
     /// `granpos` is given the granule position of the frame: see
     /// [`granule_frame`](Self::granule_frame) and
     /// [`granule_time`](Self::granule_time).
+    #[must_use]
     pub fn packetin(&mut self, op: &Packet, granpos: Option<&mut i64>) -> i32 {
         // A completely empty packet indicates a dropped frame and is treated exactly
         // like an inter frame with no coded blocks. Only proceed if we have a non-empty
@@ -1807,11 +2041,11 @@ impl DecCtx {
         // delay since they need some pixels from the next fragment row. Thus the actual
         // number of decoded rows available is slightly smaller for the first MCU, and
         // slightly larger for the last.
-        let mut pipe = self.pipeline_init();
+        self.pipeline_init();
         let refi = refi as usize;
         // The frame being decoded is taken out of the state while it is written, so
         // that the frames it is predicted from can be read beside it.
-        let mut frame = std::mem::take(&mut self.state.ref_frame_data[refi]);
+        let mut frame = core::mem::take(&mut self.state.ref_frame_data[refi]);
         let mut notstart = 0;
         let mut notdone = true;
         let mut stripe_fragy = 0;
@@ -1819,28 +2053,29 @@ impl DecCtx {
             let nvfrags = self.state.fplanes[0].nvfrags;
             let mut avail_fragy0 = nvfrags;
             let mut avail_fragy_end = nvfrags;
-            notdone = stripe_fragy + pipe.mcu_nvfrags < avail_fragy_end;
+            let mcu_nvfrags = self.pipe.mcu_nvfrags;
+            notdone = stripe_fragy + mcu_nvfrags < avail_fragy_end;
             for pli in 0..3 {
                 let fplane = self.state.fplanes[pli];
                 // Compute the first and last fragment row of the current MCU for this plane.
                 let frag_shift = i32::from(pli != 0 && self.state.pixel_fmt & 2 == 0);
-                pipe.fragy0[pli] = stripe_fragy >> frag_shift;
-                pipe.fragy_end[pli] = fplane
-                    .nvfrags
-                    .min(pipe.fragy0[pli] + (pipe.mcu_nvfrags >> frag_shift));
-                self.dc_unpredict_mcu_plane(&mut pipe, pli);
-                self.frags_recon_mcu_plane(&mut frame, &mut pipe, pli);
+                let fragy0 = stripe_fragy >> frag_shift;
+                let fragy_end = fplane.nvfrags.min(fragy0 + (mcu_nvfrags >> frag_shift));
+                self.pipe.fragy0[pli] = fragy0;
+                self.pipe.fragy_end[pli] = fragy_end;
+                self.dc_unpredict_mcu_plane(pli);
+                self.frags_recon_mcu_plane(&mut frame, pli);
                 let mut sdelay = 0;
                 let mut edelay = 0;
-                if pipe.loop_filter {
+                if self.pipe.loop_filter {
                     sdelay += notstart;
                     edelay += i32::from(notdone);
                     self.state.loop_filter_frag_rows(
                         &mut frame,
-                        &pipe.bounding_values,
+                        &self.pipe.bounding_values,
                         pli,
-                        pipe.fragy0[pli] - sdelay,
-                        pipe.fragy_end[pli] - edelay,
+                        fragy0 - sdelay,
+                        fragy_end - edelay,
                     );
                 }
                 // To fill the borders, we have an additional two pixel delay, since a fragment
@@ -1849,32 +2084,23 @@ impl DecCtx {
                 self.state.borders_fill_rows(
                     &mut frame,
                     pli,
-                    ((pipe.fragy0[pli] - sdelay) << 3) - (sdelay << 1),
-                    ((pipe.fragy_end[pli] - edelay) << 3) - (edelay << 1),
+                    ((fragy0 - sdelay) << 3) - (sdelay << 1),
+                    ((fragy_end - edelay) << 3) - (edelay << 1),
                 );
                 // Out-of-loop post-processing.
                 let pp_offset = 3 * i32::from(pli != 0);
-                if pipe.pp_level >= OC_PP_LEVEL_DEBLOCKY + pp_offset {
+                if self.pipe.pp_level >= OC_PP_LEVEL_DEBLOCKY + pp_offset {
                     // Perform de-blocking in one plane.
                     sdelay += notstart;
                     edelay += i32::from(notdone);
-                    self.deblock_frag_rows(
-                        &frame,
-                        pli,
-                        pipe.fragy0[pli] - sdelay,
-                        pipe.fragy_end[pli] - edelay,
-                    );
-                    if pipe.pp_level >= OC_PP_LEVEL_DERINGY + pp_offset {
+                    self.deblock_frag_rows(&frame, pli, fragy0 - sdelay, fragy_end - edelay);
+                    if self.pipe.pp_level >= OC_PP_LEVEL_DERINGY + pp_offset {
                         // Perform de-ringing in one plane.
                         sdelay += notstart;
                         edelay += i32::from(notdone);
-                        self.dering_frag_rows(
-                            pli,
-                            pipe.fragy0[pli] - sdelay,
-                            pipe.fragy_end[pli] - edelay,
-                        );
+                        self.dering_frag_rows(pli, fragy0 - sdelay, fragy_end - edelay);
                     }
-                } else if pipe.loop_filter {
+                } else if self.pipe.loop_filter {
                     // If no post-processing is done, we still need to delay a row for the loop
                     // filter, thanks to the strange filtering order VP3 chose.
                     sdelay += notstart;
@@ -1884,8 +2110,8 @@ impl DecCtx {
                 // sub-sampled, the effect of each of its delays is doubled, but luma might
                 // have more post-processing filters enabled than chroma, so we don't know up
                 // front which one is the limiting factor.
-                avail_fragy0 = avail_fragy0.min((pipe.fragy0[pli] - sdelay) << frag_shift);
-                avail_fragy_end = avail_fragy_end.min((pipe.fragy_end[pli] - edelay) << frag_shift);
+                avail_fragy0 = avail_fragy0.min((fragy0 - sdelay) << frag_shift);
+                avail_fragy_end = avail_fragy_end.min((fragy_end - edelay) << frag_shift);
             }
             if let Some(mut callback) = self.stripe_cb.take() {
                 // Make the callback, ensuring we flip the sense of the "start" and "end" of
@@ -1896,11 +2122,11 @@ impl DecCtx {
                     nvfrags - avail_fragy_end,
                     nvfrags - avail_fragy0,
                 );
-                frame = std::mem::take(&mut self.state.ref_frame_data[refi]);
+                frame = core::mem::take(&mut self.state.ref_frame_data[refi]);
                 self.stripe_cb = Some(callback);
             }
             notstart = 1;
-            stripe_fragy += pipe.mcu_nvfrags;
+            stripe_fragy += mcu_nvfrags;
         }
         // Finish filling in the reference frame borders.
         for pli in 0..3 {

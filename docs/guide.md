@@ -49,17 +49,21 @@ for a player that converts the picture as it comes.
 ## Post-processing
 
 `set_pplevel`, from 0 (none, the default) to `pplevel_max` (7), turns on libtheora's
-deblocking and deringing filters: the lower levels on the luma plane, the higher ones on
-the chroma planes too. Both change what `ycbcr_out` gives, not the frames later ones are
-coded from.
+deblocking and deringing filters: level 1 tracks per-block DC quantisers without filtering,
+levels 2 to 4 deblock and dering the luma plane, and levels 5 to 7 filter the chroma planes
+too. Enabling post-processing from 0 waits for a key frame to begin tracking DC quantisers;
+once tracking is active, changing between levels 1 to 7 (or disabling with 0) takes effect on
+the next frame. Post-processing changes what `ycbcr_out` gives, not the reference frames later
+frames are coded from.
 
 ## Seeking and positions
 
-A packet's granule position names its frame: `granule_frame` gives the frame's number and
-`granule_time` its time in seconds. After seeking in the file, `set_granpos` tells the
-decoder the position of the frame before the next one it will be given; decode from a key
-frame, as the frames between depend on the ones before them. `packet_isheader` and
-`packet_iskeyframe` look at a packet without decoding it.
+A packet's granule position names its frame: `granule_frame` gives the frame's number,
+`granule_keyframe` the number of the key frame it depends on, and `granule_time` its end time
+in seconds. After seeking in the file, `set_granpos` tells the decoder the granule position of
+the next packet's frame to be decoded (not the frame before it); decode from a key frame, as
+the frames between depend on the ones before them. `packet_isheader` and `packet_iskeyframe`
+look at a packet without decoding it.
 
 ## Correspondence with libtheora
 

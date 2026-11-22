@@ -3,6 +3,7 @@
 
 use crate::bitpack::PackBuf;
 use crate::{TH_EBADHEADER, TH_NDCT_TOKENS, TH_NHUFFMAN_TABLES};
+use alloc::vec::Vec;
 
 const OC_NDCT_TOKEN_BITS: i32 = 5;
 
@@ -58,15 +59,13 @@ struct BiNode {
     nodes: [usize; 2],
 }
 
-/// A node in the Huffman tree. Instead of storing every branching in the tree,
-/// subtrees are collapsed into one node, with a table of size `1<<nbits`
-/// pointing directly to its descendants `nbits` levels down, so that more than
-/// one bit can be read at a time. A subtree need not be complete to be
-/// collapsed: the table then holds a node several times, and the node records
-/// its actual depth below its parent, which is the number of bits to advance
-/// the stream by after reaching it.
-#[derive(Clone, Copy)]
-struct HuffNode {
+/// A node in the flattened Huffman jump table. Instead of storing every
+/// branching in the tree, subtrees are collapsed into one node, with a slice of
+/// size `1 << nbits` holding its descendants `nbits` levels down directly in
+/// `table`, so that more than one bit can be read at a time without a second
+/// node-array indirection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HuffNode {
     /// The number of bits of the code needed to descend through this node. 0 is a
     /// leaf.
     nbits: u8,
@@ -74,15 +73,16 @@ struct HuffNode {
     token: u8,
     /// The depth of the node, relative to its parent in the collapsed tree.
     depth: u8,
-    /// Where the node's `1<<nbits` children begin in the tree's table.
+    /// Where the node's `1 << nbits` children begin in `table`.
     nodes: u32,
 }
 
-/// One Huffman tree: its root is node 0.
-#[derive(Clone)]
+/// One collapsed Huffman tree: `root` is the top-level node and `table` stores
+/// all child jump tables contiguously.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HuffTree {
-    nodes: Vec<HuffNode>,
-    table: Vec<u32>,
+    root: HuffNode,
+    table: Vec<HuffNode>,
 }
 
 /// Unpacks a sub-tree from the given buffer into `binodes[base..base +
@@ -172,46 +172,36 @@ fn tree_occupancy(binodes: &[BiNode], binode: usize, depth: i32) -> i32 {
 }
 
 impl HuffTree {
-    fn node_init(&mut self, nbits: i32) -> usize {
-        let table = self.table.len() as u32;
-        if nbits > 0 {
-            self.table.resize(self.table.len() + (1usize << nbits), 0);
-        }
-        self.nodes.push(HuffNode {
-            nbits: nbits as u8,
-            token: 0,
-            depth: 0,
-            nodes: table,
-        });
-        self.nodes.len() - 1
-    }
-
     /// Makes a copy of the given binary tree, as it is.
-    fn tree_copy(&mut self, binodes: &[BiNode], binode: usize) -> usize {
+    fn tree_copy(&mut self, binodes: &[BiNode], binode: usize) -> HuffNode {
         let from = binodes[binode];
-        let ret = self.node_init(i32::from(from.nbits));
-        self.nodes[ret].depth = from.depth;
-        if from.nbits != 0 {
-            let nchildren = 1usize << from.nbits;
-            let mut i = 0;
-            while i < nchildren {
-                let child = self.tree_copy(binodes, from.nodes[i]);
-                let at = self.nodes[ret].nodes as usize;
-                self.table[at + i] = child as u32;
-                let inext = i + (1usize << (from.nbits - self.nodes[child].depth));
-                i += 1;
-                while i < inext {
-                    self.table[at + i] = self.table[at + i - 1];
-                    i += 1;
-                }
-            }
-        } else {
-            self.nodes[ret].token = from.token;
+        if from.nbits == 0 {
+            return HuffNode {
+                nbits: 0,
+                token: from.token,
+                depth: from.depth,
+                nodes: 0,
+            };
         }
-        ret
+        let nchildren = 1usize << from.nbits;
+        let at = self.table.len();
+        self.table.resize(at + nchildren, HuffNode::default());
+        let mut i = 0;
+        while i < nchildren {
+            let child = self.tree_copy(binodes, from.nodes[i]);
+            let inext = i + (1usize << (from.nbits - child.depth));
+            self.table[at + i..at + inext].fill(child);
+            i = inext;
+        }
+        HuffNode {
+            nbits: from.nbits,
+            token: 0,
+            depth: from.depth,
+            nodes: at as u32,
+        }
     }
 
-    /// Fills the table at `table` with all the children in the sub-tree at the
+    /// Fills `self.table[table..]` with all the children in the sub-tree at the
     /// given depth. `level` is the current level in the table: at 0 the current
     /// node is stored, whether it is a leaf or not.
     fn node_fill(
@@ -224,10 +214,8 @@ impl HuffTree {
     ) {
         if level <= 0 || binodes[binode].nbits == 0 {
             binodes[binode].depth = (depth - level) as u8;
-            let node = self.tree_collapse(binodes, binode) as u32;
-            for i in 0..1usize << level {
-                self.table[table + i] = node;
-            }
+            let node = self.tree_collapse(binodes, binode);
+            self.table[table..table + (1usize << level)].fill(node);
         } else {
             let level = level - 1;
             let children = binodes[binode].nodes;
@@ -245,7 +233,7 @@ impl HuffTree {
     /// Finds the largest complete sub-tree rooted at the current node and collapses
     /// it into a single node, then does the same with all the children of that
     /// node.
-    fn tree_collapse(&mut self, binodes: &mut [BiNode], binode: usize) -> usize {
+    fn tree_collapse(&mut self, binodes: &mut [BiNode], binode: usize) -> HuffNode {
         let mindepth = tree_mindepth(binodes, binode);
         let mut depth = mindepth;
         let mut occupancy = 1 << mindepth;
@@ -261,20 +249,26 @@ impl HuffTree {
         if depth <= 1 {
             return self.tree_copy(binodes, binode);
         }
-        let root = self.node_init(depth);
-        self.nodes[root].depth = binodes[binode].depth;
-        let table = self.nodes[root].nodes as usize;
+        let root_depth = binodes[binode].depth;
+        let table = self.table.len();
+        self.table
+            .resize(table + (1usize << depth), HuffNode::default());
         self.node_fill(table, binodes, binode, depth, depth);
-        root
+        HuffNode {
+            nbits: depth as u8,
+            token: 0,
+            depth: root_depth,
+            nodes: table as u32,
+        }
     }
 
     /// `oc_huff_token_decode`: unpacks a single token using this tree.
     #[inline]
     pub(crate) fn token_decode(&self, opb: &mut PackBuf) -> usize {
-        let mut node = self.nodes[0];
+        let mut node = self.root;
         while node.nbits != 0 {
             let bits = opb.look(i32::from(node.nbits));
-            node = self.nodes[self.table[node.nodes as usize + bits] as usize];
+            node = self.table[node.nodes as usize + bits];
             opb.adv(i32::from(node.depth));
         }
         usize::from(node.token)
@@ -294,10 +288,10 @@ pub(crate) fn huff_trees_unpack(opb: &mut PackBuf) -> Result<Vec<HuffTree>, i32>
         }
         // And collapse it.
         let mut tree = HuffTree {
-            nodes: Vec::new(),
+            root: HuffNode::default(),
             table: Vec::new(),
         };
-        tree.tree_collapse(&mut binodes, 0);
+        tree.root = tree.tree_collapse(&mut binodes, 0);
         trees.push(tree);
     }
     Ok(trees)

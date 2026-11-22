@@ -55,6 +55,7 @@
 //! }
 //! ```
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 // Loops over several tables by one index, and arithmetic, are kept as the C
 // library has them.
@@ -65,12 +66,20 @@
     clippy::explicit_counter_loop
 )]
 
+extern crate alloc;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctest {}
+
 mod bitpack;
+mod color;
 mod decode;
 mod huffdec;
 mod idct;
 mod info;
 mod internal;
+mod ogv;
 mod quant;
 mod state;
 
@@ -81,11 +90,11 @@ pub use info::{
     version_string,
 };
 pub use ogg_nrp::Packet;
+pub use ogv::{OgvDecoder, OgvEvent};
 pub use quant::{QuantInfo, QuantRanges};
 
 // Error codes.
-/// An invalid pointer was provided. (Nothing in this crate returns it: it has
-/// no pointers to be invalid.)
+/// An invalid pointer or memory allocation failure (`TH_EFAULT`).
 pub const TH_EFAULT: i32 = -1;
 /// An invalid argument was provided.
 pub const TH_EINVAL: i32 = -10;
@@ -104,6 +113,90 @@ pub const TH_EBADPACKET: i32 = -24;
 /// not changed.
 pub const TH_DUPFRAME: i32 = 1;
 
+/// Typed representation of libtheora's negative `TH_E*` error codes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TheoraError {
+    /// Memory allocation or buffer capacity overflow ([`TH_EFAULT`]).
+    Fault,
+    /// An invalid argument or parameter was provided ([`TH_EINVAL`]).
+    InvalidArgument,
+    /// Header contents were incomplete, invalid, or out of order ([`TH_EBADHEADER`]).
+    BadHeader,
+    /// The packet is not a Theora header ([`TH_ENOTFORMAT`]).
+    NotFormat,
+    /// The bitstream version is not supported by this decoder ([`TH_EVERSION`]).
+    Version,
+    /// The bitstream uses an unimplemented feature ([`TH_EIMPL`]).
+    NotImplemented,
+    /// The video data packet is malformed or is a header packet ([`TH_EBADPACKET`]).
+    BadPacket,
+}
+
+impl TheoraError {
+    /// Returns the negative `TH_E*` error code corresponding to `self`.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Fault => TH_EFAULT,
+            Self::InvalidArgument => TH_EINVAL,
+            Self::BadHeader => TH_EBADHEADER,
+            Self::NotFormat => TH_ENOTFORMAT,
+            Self::Version => TH_EVERSION,
+            Self::NotImplemented => TH_EIMPL,
+            Self::BadPacket => TH_EBADPACKET,
+        }
+    }
+
+    /// Converts a `TH_E*` return code into a [`TheoraError`], returning `None`
+    /// if `code` is non-negative (`0`, [`TH_DUPFRAME`], or a positive header
+    /// count) or is not a recognized `TH_E*` constant.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            TH_EFAULT => Some(Self::Fault),
+            TH_EINVAL => Some(Self::InvalidArgument),
+            TH_EBADHEADER => Some(Self::BadHeader),
+            TH_ENOTFORMAT => Some(Self::NotFormat),
+            TH_EVERSION => Some(Self::Version),
+            TH_EIMPL => Some(Self::NotImplemented),
+            TH_EBADPACKET => Some(Self::BadPacket),
+            _ => None,
+        }
+    }
+}
+
+impl core::fmt::Display for TheoraError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::Fault => "allocation failure or capacity overflow (TH_EFAULT)",
+            Self::InvalidArgument => "invalid argument (TH_EINVAL)",
+            Self::BadHeader => "invalid or out-of-order Theora header (TH_EBADHEADER)",
+            Self::NotFormat => "not a Theora stream header (TH_ENOTFORMAT)",
+            Self::Version => "unsupported Theora bitstream version (TH_EVERSION)",
+            Self::NotImplemented => "unimplemented Theora bitstream feature (TH_EIMPL)",
+            Self::BadPacket => "invalid Theora video data packet (TH_EBADPACKET)",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for TheoraError {}
+
+impl From<TheoraError> for i32 {
+    fn from(err: TheoraError) -> Self {
+        err.code()
+    }
+}
+
+impl TryFrom<i32> for TheoraError {
+    type Error = i32;
+
+    fn try_from(code: i32) -> Result<Self, Self::Error> {
+        Self::from_code(code).ok_or(code)
+    }
+}
+
 /// The number of Huffman tables used by Theora.
 pub const TH_NHUFFMAN_TABLES: usize = 80;
 /// The number of DCT token values in each table.
@@ -111,7 +204,7 @@ pub const TH_NDCT_TOKENS: usize = 32;
 
 /// One plane of a picture (`th_img_plane`): `height` rows of `width` pixels, a
 /// byte each, the rows `stride` bytes apart in `data`, top row first.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImgPlane<'a> {
     /// The width of this plane.
     pub width: i32,
@@ -121,6 +214,38 @@ pub struct ImgPlane<'a> {
     pub stride: i32,
     /// The pixels, from the beginning of the first row.
     pub data: &'a [u8],
+}
+
+impl<'a> ImgPlane<'a> {
+    /// Returns an iterator over the `height` pixel rows from top to bottom,
+    /// yielding a slice of `width` bytes per row without any inter-row `stride`
+    /// padding.
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + DoubleEndedIterator + use<'a> {
+        let data = self.data;
+        let (nrows, width, stride) = if self.height <= 0 || self.width < 0 {
+            (0, 0, 0)
+        } else if self.width == 0 {
+            (self.height as usize, 0, 0)
+        } else {
+            let w = self.width as usize;
+            let h = self.height as usize;
+            if data.len() < w {
+                (0, 0, 0)
+            } else if self.stride < 0 {
+                (usize::from(h >= 1), w, 0)
+            } else {
+                let s = self.stride as usize;
+                let max_rows = (data.len() - w)
+                    .checked_div(s)
+                    .map_or(h, |q| q.saturating_add(1));
+                (h.min(max_rows), w, s)
+            }
+        };
+        (0..nrows).map(move |y| {
+            let start = y * stride;
+            &data[start..start + width]
+        })
+    }
 }
 
 /// A picture (`th_ycbcr_buffer`): the Y', Cb and Cr planes, in that order. The

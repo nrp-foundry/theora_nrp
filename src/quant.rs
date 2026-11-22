@@ -4,6 +4,7 @@
 use crate::TH_EBADHEADER;
 use crate::bitpack::PackBuf;
 use crate::internal::{OC_FZIG_ZAG, oc_ilog};
+use alloc::{vec, vec::Vec};
 
 /// A set of quantisation matrices over a range of quality indices
 /// (`th_quant_ranges`): `nranges` ranges whose sizes sum to 63, with `nranges +

@@ -4,22 +4,22 @@
 use crate::bitpack::PackBuf;
 use crate::huffdec::{HuffTree, huff_trees_unpack};
 use crate::quant::{QuantInfo, quant_params_unpack};
-use crate::{TH_EBADHEADER, TH_ENOTFORMAT, TH_EVERSION};
+use crate::{TH_EBADHEADER, TH_EFAULT, TH_ENOTFORMAT, TH_EVERSION};
+use alloc::vec::Vec;
 use ogg_nrp::Packet;
 
 pub(crate) const TH_VERSION_MAJOR: u8 = 3;
 pub(crate) const TH_VERSION_MINOR: u8 = 2;
 pub(crate) const TH_VERSION_SUB: u8 = 1;
 
-/// The currently defined color spaces (`th_colorspace`), as
-/// [`Info::colorspace`] holds them. The color space was not specified at the
-/// encoder. It may be conveyed by an external means.
+/// Color space (`th_colorspace`) was not specified at the encoder. It may be
+/// conveyed by an external means.
 pub const TH_CS_UNSPECIFIED: u32 = 0;
-/// A color space designed for NTSC content.
+/// A color space (`th_colorspace`) designed for NTSC content (ITU-R BT.470M).
 pub const TH_CS_ITU_REC_470M: u32 = 1;
-/// A color space designed for PAL/SECAM content.
+/// A color space (`th_colorspace`) designed for PAL/SECAM content (ITU-R BT.470BG).
 pub const TH_CS_ITU_REC_470BG: u32 = 2;
-/// The total number of currently defined color spaces.
+/// One past the highest defined `TH_CS_*` color space value (`3`).
 pub const TH_CS_NSPACES: u32 = 3;
 
 /// The currently defined pixel formats (`th_pixel_fmt`): how the two chroma
@@ -66,10 +66,10 @@ pub struct Info {
     /// Its subminor version.
     pub version_subminor: u8,
     /// The encoded frame width. This must be a multiple of 16, and less than
-    /// 1048576.
+    /// `1_048_576`.
     pub frame_width: u32,
     /// The encoded frame height. This must be a multiple of 16, and less than
-    /// 1048576.
+    /// `1_048_576`.
     pub frame_height: u32,
     /// The displayed picture width. This must be no larger than the frame width.
     pub pic_width: u32,
@@ -91,8 +91,13 @@ pub struct Info {
     pub aspect_numerator: u32,
     /// The aspect ratio's denominator.
     pub aspect_denominator: u32,
-    /// The color space: one of the `TH_CS_*` values, or whatever else the stream
-    /// says.
+    /// The color space: [`TH_CS_UNSPECIFIED`] (`0`), [`TH_CS_ITU_REC_470M`] (`1`),
+    /// or [`TH_CS_ITU_REC_470BG`] (`2`).
+    ///
+    /// Note that [`decode_headerin`] stores the raw 8-bit value from the stream
+    /// header without rejecting reserved values (`>= TH_CS_NSPACES`), whereas
+    /// [`DecCtx::alloc`](crate::DecCtx::alloc) requires `colorspace < TH_CS_NSPACES`
+    /// (returning `None` for reserved values unless reset to [`TH_CS_UNSPECIFIED`]).
     pub colorspace: u32,
     /// The pixel format.
     pub pixel_fmt: PixelFmt,
@@ -159,6 +164,54 @@ impl Info {
             || self.version_major == maj
                 && (self.version_minor > min
                     || self.version_minor == min && self.version_subminor >= sub)
+    }
+
+    fn clamped_granule_shift(&self) -> i32 {
+        if self.keyframe_granule_shift < 0 || self.keyframe_granule_shift > 31 {
+            31
+        } else {
+            self.keyframe_granule_shift
+        }
+    }
+
+    /// `th_granule_frame`: converts `granpos` to a 0-based frame index, or `-1`
+    /// if `granpos` is negative (or `0` on a `>= 3.2.1` stream).
+    #[must_use]
+    pub fn granule_frame(&self, granpos: i64) -> i64 {
+        if granpos >= 0 {
+            let shift = self.clamped_granule_shift();
+            let iframe = granpos >> shift;
+            let pframe = granpos - (iframe << shift);
+            // 3.2.0 streams store the frame index in the granule position. 3.2.1 and later
+            // store the frame count. We return the index, so adjust the value if we have a
+            // 3.2.1 or later stream.
+            return iframe + pframe - i64::from(self.version_check(3, 2, 1));
+        }
+        -1
+    }
+
+    /// Extracts the 0-based frame index of the keyframe that `granpos` depends
+    /// on (for two-pass Ogg bisection seeking), or `-1` if `granpos` is negative
+    /// (or `0` on a `>= 3.2.1` stream).
+    #[must_use]
+    pub fn granule_keyframe(&self, granpos: i64) -> i64 {
+        if granpos >= 0 {
+            let shift = self.clamped_granule_shift();
+            let iframe = granpos >> shift;
+            return iframe - i64::from(self.version_check(3, 2, 1));
+        }
+        -1
+    }
+
+    /// `th_granule_time`: converts `granpos` to the frame's end time in seconds,
+    /// or `-1.0` if `granpos < 0` or `fps_numerator == 0`.
+    #[must_use]
+    pub fn granule_time(&self, granpos: i64) -> f64 {
+        if granpos >= 0 && self.fps_numerator != 0 {
+            return (i128::from(self.granule_frame(granpos)) + 1) as f64
+                * (f64::from(self.fps_denominator) / f64::from(self.fps_numerator));
+        }
+        -1.0
     }
 }
 
@@ -247,7 +300,7 @@ impl Comment {
 
 /// What the third header packet holds (`th_setup_info`): the Huffman trees and
 /// the quantisation parameters a decoder is made from.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupInfo {
     pub(crate) huff_tables: Vec<HuffTree>,
     pub(crate) qinfo: QuantInfo,
@@ -261,9 +314,19 @@ impl SetupInfo {
     }
 }
 
-/// Unpacks a series of octets.
+/// Unpacks a short fixed-size series of octets (e.g. the 6-byte `"theora"` tag).
 fn unpack_octets(opb: &mut PackBuf, len: usize) -> Vec<u8> {
     (0..len).map(|_| opb.read(8) as u8).collect()
+}
+
+/// Unpacks an untrusted length of octets using fallible reservation.
+fn try_unpack_octets(opb: &mut PackBuf, len: usize) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| TH_EFAULT)?;
+    for _ in 0..len {
+        out.push(opb.read(8) as u8);
+    }
+    Ok(out)
 }
 
 /// Unpacks a 32-bit integer encoded by octets in little-endian form.
@@ -333,19 +396,36 @@ fn comment_unpack(opb: &mut PackBuf, tc: &mut Comment) -> i32 {
     if len < 0 || len > opb.bytes_left() {
         return TH_EBADHEADER;
     }
-    tc.vendor = Some(unpack_octets(opb, len as usize));
+    let Ok(len_u) = usize::try_from(len) else {
+        return TH_EFAULT;
+    };
+    let vendor = match try_unpack_octets(opb, len_u) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    tc.vendor = Some(vendor);
     // Read the user comments. (The count is the C library's int.)
     let comments = unpack_length(opb) as i32;
     let len = i64::from(comments);
     if len < 0 || len << 2 > opb.bytes_left() {
         return TH_EBADHEADER;
     }
+    if tc.user_comments.try_reserve(comments as usize).is_err() {
+        return TH_EFAULT;
+    }
     for _ in 0..comments {
         let len = unpack_length(opb);
         if len < 0 || len > opb.bytes_left() {
             return TH_EBADHEADER;
         }
-        tc.user_comments.push(unpack_octets(opb, len as usize));
+        let Ok(len_u) = usize::try_from(len) else {
+            return TH_EFAULT;
+        };
+        let comment = match try_unpack_octets(opb, len_u) {
+            Ok(c) => c,
+            Err(err) => return err,
+        };
+        tc.user_comments.push(comment);
     }
     if opb.bytes_left() < 0 {
         TH_EBADHEADER
@@ -372,7 +452,8 @@ fn setup_unpack(opb: &mut PackBuf) -> Result<SetupInfo, i32> {
 /// [`TH_EBADHEADER`](crate::TH_EBADHEADER) for a bad header or one out of
 /// order, [`TH_EVERSION`](crate::TH_EVERSION) for a stream of a later version,
 /// [`TH_ENOTFORMAT`](crate::TH_ENOTFORMAT) for a packet that is not a Theora
-/// header.
+/// header, or [`TH_EFAULT`](crate::TH_EFAULT) if allocation fails.
+#[must_use]
 pub fn decode_headerin(
     info: &mut Info,
     tc: &mut Comment,
