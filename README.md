@@ -31,7 +31,7 @@ its frames into Y'CbCr pictures, and filters them as libtheora's post-processing
 
 ```toml
 [dependencies]
-theora_nrp = "0.1"
+theora_nrp = "0.2"
 ```
 
 ## Quick start

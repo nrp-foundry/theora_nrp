@@ -1,7 +1,7 @@
 [package]
 name = "theora_nrp"
 description = "A Theora video decoder in pure, safe Rust: a native port of Xiph.Org's libtheora decoder, picture for picture, with its post-processing filters."
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "BSD-3-Clause"

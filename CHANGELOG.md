@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0
+
+- **High-level `.ogv` decoder and Y'CbCr colour conversion.** Added `OgvDecoder` for demuxing
+  and decoding `.ogv` streams (finding the Theora bitstream alongside Vorbis or other tracks,
+  handling skeleton headers and 0-byte frame packets), cropped BT.601 full- and studio-range
+  4:2:0 / 4:2:2 / 4:4:4 Y'CbCr-to-RGB, RGBA and BGRA conversion (`ycbcr_to_rgb`,
+  `ycbcr_to_rgba`, `ycbcr_to_bgra`), `DecCtx::alloc_with_max_pixels`,
+  `Info::granule_keyframe`, `ImgPlane::rows`, and typed `TheoraError`.
+
+- **`#![no_std]` support and updated `ogg_nrp` 0.2.** Disabling default features builds with
+  `#![no_std]` and `alloc`.
+
+- **Faster frame decoding and 32-bit safety fixes.** Stored the decode `Pipeline` inline on
+  `DecCtx` (eliminating per-frame buffer allocations), flattened `HuffTree` nodes into
+  contiguous arrays, added a DC-only `frag_recon_dc` fast path and slice-based vertical loop
+  filter, guarded 32-bit superblock/macroblock/plane dimension overflows, and guarded
+  `i64::MAX` / zero-FPS edge cases in `granule_time` and `set_granpos`.
+
+- Output is unchanged, checked against `libtheoradec` 1.1.1 across all post-processing levels.
+
 ## 0.1.0
 
 - First release: a native port of the decoder of [libtheora](https://github.com/xiph/theora)
