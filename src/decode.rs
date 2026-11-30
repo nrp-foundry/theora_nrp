@@ -3,7 +3,7 @@
 //! libtheora unless asked for).
 
 use crate::bitpack::PackBuf;
-use crate::color::convert_picture;
+use crate::color::{ColorMatrix, convert_picture, convert_picture_with_matrix};
 use crate::huffdec::HuffTree;
 use crate::info::{Info, SetupInfo};
 use crate::internal::{
@@ -784,6 +784,123 @@ impl DecCtx {
             self.state.info.pic_height,
             out,
             stride,
+        )
+    }
+
+    /// Converts the cropped display picture (`pic_width` by `pic_height` at
+    /// `pic_x`, `pic_y`) into packed 24-bit RGB (`[R, G, B]`) using the specified
+    /// [`ColorMatrix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TheoraError::InvalidArgument`] if `stride < pic_width as usize * 3`
+    /// or `out` is too small to hold `pic_height` rows at `stride`.
+    pub fn picture_rgb_with_matrix(
+        &self,
+        out: &mut [u8],
+        stride: usize,
+        matrix: ColorMatrix,
+    ) -> Result<(), TheoraError> {
+        let planes = self.ycbcr_out();
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        convert_picture_with_matrix::<3, 0, 1, 2>(
+            &planes,
+            self.state.pixel_fmt,
+            self.state.info.pic_x,
+            top_pic_y,
+            self.state.info.pic_width,
+            self.state.info.pic_height,
+            out,
+            stride,
+            matrix,
+        )
+    }
+
+    /// Converts the cropped display picture (`pic_width` by `pic_height` at
+    /// `pic_x`, `pic_y`) into packed 32-bit RGBA (`[R, G, B, 255]`) using the
+    /// specified [`ColorMatrix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TheoraError::InvalidArgument`] if `stride < pic_width as usize * 4`
+    /// or `out` is too small to hold `pic_height` rows at `stride`.
+    pub fn picture_rgba_with_matrix(
+        &self,
+        out: &mut [u8],
+        stride: usize,
+        matrix: ColorMatrix,
+    ) -> Result<(), TheoraError> {
+        let planes = self.ycbcr_out();
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        convert_picture_with_matrix::<4, 0, 1, 2>(
+            &planes,
+            self.state.pixel_fmt,
+            self.state.info.pic_x,
+            top_pic_y,
+            self.state.info.pic_width,
+            self.state.info.pic_height,
+            out,
+            stride,
+            matrix,
+        )
+    }
+
+    /// Converts the cropped display picture (`pic_width` by `pic_height` at
+    /// `pic_x`, `pic_y`) into packed 32-bit BGRA (`[B, G, R, 255]`) using the
+    /// specified [`ColorMatrix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TheoraError::InvalidArgument`] if `stride < pic_width as usize * 4`
+    /// or `out` is too small to hold `pic_height` rows at `stride`.
+    pub fn picture_bgra_with_matrix(
+        &self,
+        out: &mut [u8],
+        stride: usize,
+        matrix: ColorMatrix,
+    ) -> Result<(), TheoraError> {
+        let planes = self.ycbcr_out();
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        convert_picture_with_matrix::<4, 2, 1, 0>(
+            &planes,
+            self.state.pixel_fmt,
+            self.state.info.pic_x,
+            top_pic_y,
+            self.state.info.pic_width,
+            self.state.info.pic_height,
+            out,
+            stride,
+            matrix,
+        )
+    }
+
+    /// Resets reference-frame tracking and granule counters before seeking to a
+    /// new keyframe or rewinding to the start of the stream.
+    #[cfg(feature = "std")]
+    pub(crate) fn reset_for_seek(&mut self) {
+        self.state.ref_frame_idx = [-1; 4];
+        self.state.keyframe_num = 0;
+        self.state.curframe_num = 0;
+        self.state.granpos = 0;
+        self.state.frame_type = crate::internal::OC_UNKWN_FRAME;
+        self.pp_frame_state = 0;
+        self.pp_frame_buf = self.state.ref_frame_bufs;
+        self.pp_frame_src = [PlaneBuf::Ref(0); 3];
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn crop_params(&self) -> (usize, u32, u32, u32, u32) {
+        let top_pic_y =
+            self.state.info.frame_height - self.state.info.pic_height - self.state.info.pic_y;
+        (
+            self.state.pixel_fmt,
+            self.state.info.pic_x,
+            top_pic_y,
+            self.state.info.pic_width,
+            self.state.info.pic_height,
         )
     }
 

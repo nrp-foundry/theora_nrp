@@ -56,6 +56,7 @@
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 // Loops over several tables by one index, and arithmetic, are kept as the C
 // library has them.
@@ -72,6 +73,10 @@ extern crate alloc;
 #[doc = include_str!("../README.md")]
 mod readme_doctest {}
 
+#[cfg(doctest)]
+#[doc = include_str!("../docs/guide.md")]
+mod guide_doctest {}
+
 mod bitpack;
 mod color;
 mod decode;
@@ -83,6 +88,10 @@ mod ogv;
 mod quant;
 mod state;
 
+pub use color::{
+    ColorMatrix, ycbcr_to_bgra, ycbcr_to_bgra_matrix, ycbcr_to_rgb, ycbcr_to_rgb_matrix,
+    ycbcr_to_rgba, ycbcr_to_rgba_matrix,
+};
 pub use decode::{DecCtx, StripeCallback};
 pub use info::{
     Comment, Info, PixelFmt, SetupInfo, TH_CS_ITU_REC_470BG, TH_CS_ITU_REC_470M, TH_CS_NSPACES,
@@ -90,6 +99,9 @@ pub use info::{
     version_string,
 };
 pub use ogg_nrp::Packet;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use ogv::{DecodedFrame, OgvReadError, OgvReader};
 pub use ogv::{OgvDecoder, OgvEvent};
 pub use quant::{QuantInfo, QuantRanges};
 

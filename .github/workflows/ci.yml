@@ -1,7 +1,8 @@
 # Checks every push and pull request, with the Rust of rust-toolchain.toml: the formatting (the
-# Rust style guide's, by rustfmt), clippy, no_std, the documentation and the tests (both debug
-# with overflow checks and release), the golden tests against libtheora among them. The comparison
-# with libtheora itself (compare/compare.sh) needs its source and is not run here.
+# Rust style guide's, by rustfmt), clippy, no_std (host, 32-bit bare-metal ARM, and wasm32), the
+# documentation and the tests (both debug with overflow checks and release), the golden tests
+# against libtheora among them. The comparison with libtheora itself (compare/compare.sh) needs
+# its source and is not run here.
 name: CI
 
 on:
@@ -21,6 +22,7 @@ jobs:
         with:
           toolchain: "1.100"
           components: rustfmt, clippy
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Formatting
         run: cargo fmt --check
@@ -28,6 +30,10 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Check no_std
         run: cargo check --no-default-features
+      - name: Check no_std (thumbv7em-none-eabihf)
+        run: cargo check --no-default-features --target thumbv7em-none-eabihf
+      - name: Check no_std (wasm32-unknown-unknown)
+        run: cargo check --no-default-features --target wasm32-unknown-unknown
       - name: Documentation
         run: cargo doc --no-deps --all-features
         env:

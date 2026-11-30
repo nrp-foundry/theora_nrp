@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+- **`OgvReader`: `.ogv` file playback and seeking.** Added `OgvReader` (with `std`), which
+  reads `.ogv` files frame by frame, reports duration and frame count, and seeks to any frame
+  or time by two-pass Ogg bisection, with `DecodedFrame` and `OgvReadError`. Added
+  `ColorMatrix` (BT.601 and BT.709, chosen with `ColorMatrix::for_info`) and the `*_matrix`
+  conversions to RGB, RGBA and BGRA, and the `ogv_seek` example. Now uses ogg_nrp 0.3.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/theora_nrp>.
+
 ## 0.2.0
 
 - **High-level `.ogv` decoder and Y'CbCr colour conversion.** Added `OgvDecoder` for demuxing
@@ -27,7 +41,7 @@
   author's), where it was `theora-rs`: `decode_headerin` with `Info`, `Comment` and
   `SetupInfo` for the headers, `DecCtx` for the frames, post-processing at levels 0 to 7, and
   `th_decode_ctl`'s other requests as methods. Its packets come from
-  [ogg_nrp](https://github.com/OctoKeights/ogg_nrp), the port of libogg.
+  [ogg_nrp](https://github.com/nrp-foundry/ogg_nrp), the port of libogg.
 
 - **Checked against libtheora.** Every plane of every frame matches libtheora's, at every
   post-processing level, on twenty-six videos whole and damaged (see
